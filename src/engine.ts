@@ -261,7 +261,8 @@ export async function runCheck(
 
   const toAdd = new Map<string, string>(); // vault path → real path
   const toStat: { path: string; real: string; mtime: number; size: number }[] = [];
-  const toChange = new Map<string, string>();
+  /** Edited files, with the disk stat that showed the edit. */
+  const toChange = new Map<string, { real: string; mtime: number; size: number }>();
   /**
    * quick: proven by a listing that lost only a few items; dropped without waiting.
    * caseTwin: the listing has the same name in a different case.
@@ -439,7 +440,7 @@ export async function runCheck(
         result.filesChecked++;
         // Listed a moment ago, gone now: wait for the next listing to agree.
         if (!st) missing.set(f.path, { real: f.real, quick: false });
-        else if (st.mtime !== f.mtime || st.size !== f.size) toChange.set(f.path, f.real);
+        else if (st.mtime !== f.mtime || st.size !== f.size) toChange.set(f.path, { real: f.real, mtime: st.mtime, size: st.size });
       })
     );
   }
@@ -546,9 +547,13 @@ export async function runCheck(
     }
   }
 
-  for (const [path, real] of toChange) {
+  for (const [path, { real, mtime, size }] of toChange) {
     if (stopped()) break;
     const before = vault.known(path);
+    // Obsidian may already have this version: an edit saved here between the
+    // folder's listing and the stat. Re-reading it then changes nothing and
+    // would only tell other plugins it came from another computer.
+    if (before?.kind === "file" && before.mtime === mtime && before.size === size) continue;
     try {
       await vault.reread(path, real);
     } catch {

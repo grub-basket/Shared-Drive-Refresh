@@ -16,6 +16,7 @@ interface AdapterInternals {
   fsPromises?: {
     readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
     stat(path: string): Promise<{ isFile(): boolean; isDirectory(): boolean; mtimeMs: number; size: number }>;
+    readFile(path: string, encoding: "utf8"): Promise<string>;
   };
   /** Re-reads one vault path, queued behind the adapter's own writes and renames. */
   update?(path: string): Promise<void>;
@@ -23,6 +24,8 @@ interface AdapterInternals {
   getRealPath?(path: string): string;
   /** Re-reads a path given its real spelling on disk; must run inside `queue`. */
   reconcileFile?(realPath: string, path: string, immediate?: boolean): Promise<void>;
+  /** What `update` runs inside the queue: re-read one vault path. */
+  reconcileInternalFile?(path: string): Promise<void>;
   queue?<T>(fn: () => Promise<T>): Promise<T>;
   /** Node's path module, which the adapter keeps (so this file needs no Node import). */
   path?: { join(...parts: string[]): string };
@@ -34,6 +37,9 @@ interface AdapterInternals {
  * and say the drive is unreachable. (The call itself can't be cancelled.)
  */
 const DISK_TIMEOUT_MS = 15000;
+
+/** Fired on app.workspace with the vault path after each re-read (see reread below). */
+export const REREAD_EVENT = "shared-drive-refresh:reread";
 
 function timed<T>(work: Promise<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -51,6 +57,12 @@ function timed<T>(work: Promise<T>): Promise<T> {
       }
     );
   });
+}
+
+function sameKnown(a: Known, b: Known): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.kind === "file" && b.kind === "file") return a.mtime === b.mtime && a.size === b.size;
+  return a.kind === b.kind;
 }
 
 function isGone(err: unknown): boolean {
@@ -136,19 +148,57 @@ export function obsidianSides(app: App): ObsidianSides | null {
       return typeof internals.getRealPath === "function" ? internals.getRealPath.call(adapter, path) : path;
     },
     async reread(path: string, real: string): Promise<void> {
-      // A new name spelled differently on disk (a Mac writing decomposed
-      // accents to the share, say): Obsidian has to be given the disk's spelling.
-      if (
-        real !== path &&
-        !known(path) &&
-        typeof internals.reconcileFile === "function" &&
-        typeof internals.queue === "function"
-      ) {
-        const reconcile = internals.reconcileFile.bind(adapter);
-        await internals.queue.call(adapter, () => reconcile(real, path, true));
-        return;
+      // What Obsidian had is read INSIDE the adapter's queue, in the same step
+      // as the re-read: a save made here queues its own update ahead of us, so
+      // by then it's counted as what Obsidian had, never as a change from
+      // elsewhere. (Read outside the queue, a local save landing in between
+      // would look like an arrival.)
+      let before: Known = null;
+      let changed = false;
+      /** A changed note's text as it arrived, read in the same step (see below). */
+      let text: string | undefined;
+      const queue = typeof internals.queue === "function" ? internals.queue.bind(adapter) : null;
+      const reconcileFile = typeof internals.reconcileFile === "function" ? internals.reconcileFile.bind(adapter) : null;
+      const reconcileInternal =
+        typeof internals.reconcileInternalFile === "function" ? internals.reconcileInternalFile.bind(adapter) : null;
+      // After the re-read, still inside the step: did it change anything, and
+      // if a note changed, its text straight from disk (not Obsidian's cache,
+      // which a local save queued behind us can leave holding older text).
+      const afterReread = async (): Promise<void> => {
+        const after = known(path);
+        changed = !sameKnown(before, after);
+        if (changed && after?.kind === "file" && path.toLowerCase().endsWith(".md")) {
+          const onDisk = typeof internals.getRealPath === "function" ? internals.getRealPath.call(adapter, path) : real;
+          text = await timed(fsp.readFile(full(onDisk), "utf8")).catch(() => undefined);
+        }
+      };
+      if (queue && reconcileFile && real !== path && !known(path)) {
+        // A new name spelled differently on disk (a Mac writing decomposed
+        // accents to the share, say): Obsidian has to be given the disk's spelling.
+        await queue(async () => {
+          before = known(path);
+          await reconcileFile(real, path, true);
+          await afterReread();
+        });
+      } else if (queue && reconcileInternal) {
+        await queue(async () => {
+          before = known(path);
+          await reconcileInternal(path);
+          await afterReread();
+        });
+      } else {
+        before = known(path);
+        await update(path);
+        await afterReread();
       }
-      await update(path);
+      // Tell other plugins this path changed on another computer, with the
+      // note's text when it's a note. Stashpad uses it to never take a
+      // teammate's edit for its own user's (it would stamp their name on it).
+      // Only when the re-read actually changed what Obsidian had: if it already
+      // had this version, the edit was made here, and calling it "from
+      // elsewhere" would stop Stashpad stamping it.
+      // Keep the event name in sync with Stashpad's src/arrived-elsewhere.ts.
+      if (changed) app.workspace.trigger(REREAD_EVENT, path, text);
     },
   };
   return { io, vault };

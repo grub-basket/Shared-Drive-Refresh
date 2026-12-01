@@ -400,6 +400,21 @@ describe("runCheck", () => {
     expect(vault.known("F0/n.md")?.kind).toBe("file"); // a locked folder's notes are left as they were
   });
 
+  it("doesn't re-read an edit Obsidian already took in while the check ran (a local save)", async () => {
+    const { disk, vault, state } = setup();
+    disk.addFile("Notes/a.md", 99, 1); // saved on this computer...
+    const realStat = disk.stat.bind(disk);
+    disk.stat = async (real) => {
+      const st = await realStat(real);
+      // ...and Obsidian records the save between the folder listing and this stat.
+      if (real === "Notes/a.md" && st) vault.entries.set("Notes/a.md", { kind: "file", ...st });
+      return st;
+    };
+    const r = await runCheck(disk, vault, state, [ROOT], opts());
+    expect(vault.rereads).toEqual([]);
+    expect(r.changed).toBe(0);
+  });
+
   it("counts an edit only when Obsidian took in something new", async () => {
     const { disk, vault, state } = setup();
     disk.addFile("Notes/a.md", 99, 1);

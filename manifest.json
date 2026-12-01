@@ -1,7 +1,7 @@
 {
   "id": "shared-drive-refresh",
   "name": "Shared Drive Refresh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minAppVersion": "1.7.2",
   "description": "Shows notes that coworkers add, change or delete on a shared network drive, without restarting. For vaults where those changes don't appear on their own.",
   "author": "Human",
