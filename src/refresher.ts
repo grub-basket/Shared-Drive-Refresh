@@ -86,10 +86,10 @@ export class Refresher {
 
   /** Runs one check. A check already running is reused, except that a manual one waits its turn. */
   async check(kind: CheckKind): Promise<CheckSummary | null> {
-    if (this.running) {
+    if (this.running !== null) {
       if (kind !== "manual") return this.running;
       await this.running.catch(() => undefined);
-      if (this.running) return this.running;
+      if (this.running !== null) return this.running;
     }
     this.running = this.run(kind).finally(() => {
       this.running = null;

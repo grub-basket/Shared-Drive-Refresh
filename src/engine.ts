@@ -133,7 +133,7 @@ export interface CheckOptions {
   confirmRemovalMs?: number;
   /** An unchanged folder is still listed in full once this long has passed since its last listing. */
   relistAfterMs?: number;
-  now?(): number;
+  now?: () => number;
   /** Checked between steps: unloading, or the user turned checking off. */
   shouldStop?(): boolean;
 }
@@ -228,7 +228,7 @@ export async function runCheck(
   opts: CheckOptions
 ): Promise<CheckResult> {
   const result = emptyResult();
-  const now = opts.now ?? Date.now;
+  const now: () => number = opts.now ?? ((): number => Date.now());
   const stopped = (): boolean => opts.shouldStop?.() === true;
   const leaveAlone = (path: string): boolean => isHiddenPath(path) || (opts.skip?.(path) ?? false);
   // Node does at most four file operations at a time for the whole app. Staying
@@ -313,8 +313,8 @@ export async function runCheck(
       // Windows keeps a network folder's listing for a few seconds, so the
       // first listing after a change can be out of date. A changed folder is
       // listed once more after SETTLE_MS before its time is trusted.
-      const settling = sameTime && !last!.settled && checkStart - last!.at >= SETTLE_MS;
-      if (sameTime && !settling && checkStart - last!.at < relistMs) {
+      const settling = sameTime && !last.settled && checkStart - last.at >= SETTLE_MS;
+      if (sameTime && !settling && checkStart - last.at < relistMs) {
         result.foldersUnchanged++;
         failuresInRow = 0;
         for (const child of vault.childrenOf(folder)) {

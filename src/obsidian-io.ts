@@ -53,7 +53,7 @@ function timed<T>(work: Promise<T>): Promise<T> {
       },
       (err: unknown) => {
         window.clearTimeout(timer);
-        reject(err);
+        reject(err instanceof Error ? err : new Error(String(err)));
       }
     );
   });

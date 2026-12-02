@@ -1,4 +1,5 @@
 import { App, Notice, PluginSettingTab, Setting, TFolder } from "obsidian";
+import type { SettingDefinition, SettingDefinitionItem } from "obsidian";
 import { FolderSuggest } from "./folder-suggest";
 import { describeCheck, timeOf } from "./format";
 import type SharedDriveRefreshPlugin from "./main";
@@ -21,8 +22,31 @@ const SCOPE_HELP: Record<Scope, string> = {
 const INTERVALS = [5, 10, 15, 30, 60, 120, 300];
 const RECENT_DAYS = [1, 3, 7, 14, 30, 60];
 
+/** A settings row: the name and description used for search, and what to put on the row. */
+interface Row {
+  section?: undefined;
+  name: string;
+  desc?: string;
+  aliases?: string[];
+  build: (setting: Setting) => void;
+}
+
+/** Custom content that isn't one settings row (lists, help). */
+interface Section {
+  section: true;
+  name: string;
+  aliases?: string[];
+  build: (host: HTMLElement) => void;
+}
+
+/**
+ * The tab is described once (rows and sections grouped under headings) and drawn two ways:
+ * on Obsidian 1.13+ from getSettingDefinitions(), so its settings show in settings search,
+ * and on older versions from display(), which 1.13+ doesn't call when definitions exist.
+ */
 export class SharedDriveRefreshSettingTab extends PluginSettingTab {
   private statusLines: HTMLElement[] = [];
+  private rebuildScopeOptions: (() => void) | null = null;
 
   constructor(
     app: App,
@@ -31,65 +55,256 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    return this.layout().map(({ heading, parts }) => ({
+      type: "group" as const,
+      heading,
+      items: parts.map((part): SettingDefinition => (isRow(part) ? rowDef(part) : sectionDef(part))),
+    }));
+  }
+
   display(): void {
     const { containerEl } = this;
-    const plugin = this.plugin;
-    const s = plugin.settings;
     containerEl.empty();
-    this.statusLines = [];
+    for (const { heading, parts } of this.layout()) {
+      if (heading) new Setting(containerEl).setName(heading).setHeading();
+      for (const part of parts) {
+        if (isRow(part)) {
+          const row = new Setting(containerEl).setName(part.name);
+          if (part.desc) row.setDesc(part.desc);
+          part.build(row);
+        }
+        else part.build(containerEl.createDiv());
+      }
+    }
+  }
 
-    const save = async (restartPass = false): Promise<void> => {
-      if (restartPass) plugin.refresher.restartPass();
-      await plugin.saveSettings();
-    };
+  /** Updates the status lines in place after a check, if the tab is open. */
+  refreshStatus(): void {
+    if (this.statusLines.length && this.statusLines[0].isConnected) this.fillStatus();
+  }
 
-    // Status
-    const status = new Setting(containerEl).setName("Status");
-    for (let i = 0; i < 4; i++) this.statusLines.push(status.descEl.createDiv());
-    status.addButton((b) =>
-      b
-        .setButtonText("Check now")
-        .setCta()
-        .onClick(async () => {
-          b.setDisabled(true);
-          try {
-            await plugin.checkNow();
-          } finally {
-            b.setDisabled(false);
-          }
-        })
-    );
-    this.fillStatus();
+  private save = async (restartPass = false): Promise<void> => {
+    if (restartPass) this.plugin.refresher.restartPass();
+    await this.plugin.saveSettings();
+  };
 
-    new Setting(containerEl)
-      .setName("Check for changes")
-      .setDesc("Look for notes that other computers added, edited or deleted on the drive, and show them without restarting Obsidian.")
-      .addToggle((t) =>
-        t.setValue(s.enabled).onChange(async (v) => {
-          s.enabled = v;
-          await save();
-          this.refreshStatus();
-        })
-      );
+  private layout(): { heading?: string; parts: (Row | Section)[] }[] {
+    // Read on every draw: Obsidian 1.13+ caches these definitions from load time, before
+    // the saved settings replace the defaults object.
+    const s = (): SharedDriveRefreshPlugin["settings"] => this.plugin.settings;
+    const save = this.save;
+    return [
+      {
+        parts: [
+          {
+            name: "Status",
+            aliases: ["check now", "last check"],
+            build: (st) => {
+              st.setName("Status");
+              this.statusLines = [];
+              for (let i = 0; i < 4; i++) this.statusLines.push(st.descEl.createDiv());
+              st.addButton((b) =>
+                b
+                  .setButtonText("Check now")
+                  .setCta()
+                  .onClick(async () => {
+                    b.setDisabled(true);
+                    try {
+                      await this.plugin.checkNow();
+                    } finally {
+                      b.setDisabled(false);
+                    }
+                  })
+              );
+              this.fillStatus();
+            },
+          },
+          {
+            name: "Check for changes",
+            desc: "Look for notes that other computers added, edited or deleted on the drive, and show them without restarting Obsidian.",
+            aliases: ["enable", "turn off"],
+            build: (st) => {
+              st.addToggle((t) =>
+                t.setValue(s().enabled).onChange(async (v) => {
+                  s().enabled = v;
+                  await save();
+                  this.refreshStatus();
+                })
+              );
+            },
+          },
+        ],
+      },
+      {
+        heading: "What to check",
+        parts: [
+          {
+            name: "Folders",
+            desc: SCOPE_HELP[s().scope],
+            aliases: ["scope", "whole vault", "recently active", "choose folders"],
+            build: (st) => {
+              st.setDesc(SCOPE_HELP[s().scope]);
+              st.addDropdown((d) =>
+                d
+                  .addOptions(SCOPE_NAMES)
+                  .setValue(s().scope)
+                  .onChange(async (v) => {
+                    s().scope = v as Scope;
+                    st.setDesc(SCOPE_HELP[s().scope]);
+                    await save(true);
+                    this.rebuildScopeOptions?.();
+                    this.refreshStatus();
+                  })
+              );
+            },
+          },
+          {
+            section: true,
+            name: "Recently active folders and chosen folders",
+            aliases: ["recently active means", "go through the rest of the vault", "add a folder to check"],
+            build: (host) => {
+              const draw = (): void => {
+                host.empty();
+                this.scopeOptions(host);
+              };
+              this.rebuildScopeOptions = draw;
+              draw();
+            },
+          },
+        ],
+      },
+      {
+        heading: "How often",
+        parts: [
+          {
+            name: "Check every",
+            desc: "How soon other people's changes show. Shorter means more reading from the drive.",
+            aliases: ["interval", "seconds"],
+            build: (st) => {
+              st.addDropdown((d) => {
+                for (const n of INTERVALS) d.addOption(String(n), n < 60 ? `${n} seconds` : n === 60 ? "1 minute" : `${n / 60} minutes`);
+                if (!INTERVALS.includes(s().intervalSeconds)) d.addOption(String(s().intervalSeconds), `${s().intervalSeconds} seconds`);
+                d.setValue(String(s().intervalSeconds)).onChange(async (v) => {
+                  s().intervalSeconds = Number(v);
+                  await save();
+                });
+              });
+            },
+          },
+          {
+            name: "Folders per check",
+            desc: "A vault with more folders than this is gone through over several checks. Lower it if Obsidian feels slow while checking; raise it if changes take too long to show.",
+            build: (st) => {
+              st.addDropdown((d) => {
+                for (const n of FOLDER_BUDGETS) d.addOption(String(n), n.toLocaleString());
+                if (!FOLDER_BUDGETS.includes(s().folderBudget)) d.addOption(String(s().folderBudget), s().folderBudget.toLocaleString());
+                d.setValue(String(s().folderBudget)).onChange(async (v) => {
+                  s().folderBudget = Number(v);
+                  await save();
+                });
+              });
+            },
+          },
+          {
+            name: "Check when you come back to Obsidian",
+            desc: "Also checks the folders of open notes when you switch back to Obsidian or open a note.",
+            build: (st) => {
+              st.addToggle((t) =>
+                t.setValue(s().checkOnFocus).onChange(async (v) => {
+                  s().checkOnFocus = v;
+                  await save();
+                })
+              );
+            },
+          },
+        ],
+      },
+      {
+        heading: "Leave alone",
+        parts: [
+          {
+            name: "Skip Obsidian's excluded files",
+            desc: "Folders listed in Settings → Files and links → Excluded files aren't checked. A quick way to leave out big folders nobody uses in Obsidian.",
+            build: (st) => {
+              st.addToggle((t) =>
+                t.setValue(s().skipExcluded).onChange(async (v) => {
+                  s().skipExcluded = v;
+                  await save(true);
+                })
+              );
+            },
+          },
+          {
+            name: "Check edits to",
+            desc: "New and deleted files are found either way. Checking for edits reads each file's details once per check.",
+            aliases: ["file types", "every file"],
+            build: (st) => {
+              st.addDropdown((d) =>
+                d
+                  .addOptions({ notes: "Notes, bases and canvases", all: "Every file (slower)" })
+                  .setValue(s().editTypes)
+                  .onChange(async (v) => {
+                    s().editTypes = v === "all" ? "all" : "notes";
+                    await save();
+                  })
+              );
+            },
+          },
+          {
+            section: true,
+            name: "Folders to skip",
+            aliases: ["add a folder to skip", "exclude"],
+            build: (host) => {
+              new Setting(host).setName("Folders to skip").setDesc("Never checked, whatever is chosen above.");
+              this.folderList(host, s().skipFolders, "Add a folder to skip", () => save(true));
+            },
+          },
+        ],
+      },
+      {
+        heading: "Display",
+        parts: [
+          {
+            name: "Show in the status bar",
+            desc: "The time of the last check. Click it to check now.",
+            build: (st) => {
+              st.addToggle((t) =>
+                t.setValue(s().statusBar).onChange(async (v) => {
+                  s().statusBar = v;
+                  await save();
+                })
+              );
+            },
+          },
+          {
+            name: "Notify when changes are picked up",
+            desc: "A short message each time other people's changes are found.",
+            aliases: ["notice"],
+            build: (st) => {
+              st.addToggle((t) =>
+                t.setValue(s().noticeOnChanges).onChange(async (v) => {
+                  s().noticeOnChanges = v;
+                  await save();
+                })
+              );
+            },
+          },
+        ],
+      },
+      {
+        heading: "Help",
+        parts: [{ section: true, name: "Help", aliases: ["commands", "good to know", "version"], build: (host) => this.help(host) }],
+      },
+    ];
+  }
 
-    // What to check
-    new Setting(containerEl).setName("What to check").setHeading();
-    new Setting(containerEl)
-      .setName("Folders")
-      .setDesc(SCOPE_HELP[s.scope])
-      .addDropdown((d) =>
-        d
-          .addOptions(SCOPE_NAMES)
-          .setValue(s.scope)
-          .onChange(async (v) => {
-            s.scope = v as Scope;
-            await save(true);
-            this.display();
-          })
-      );
-
+  /** The rows that depend on the chosen folders option. Redrawn in place when it changes. */
+  private scopeOptions(host: HTMLElement): void {
+    const s = this.plugin.settings;
+    const save = this.save;
     if (s.scope === "recent") {
-      new Setting(containerEl)
+      new Setting(host)
         .setName("Recently active means changed in the last")
         .setDesc("Based on when notes were last saved, by anyone.")
         .addDropdown((d) => {
@@ -101,7 +316,7 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
             this.refreshStatus();
           });
         });
-      new Setting(containerEl)
+      new Setting(host)
         .setName("Also go through the rest of the vault slowly")
         .setDesc("Finds new activity in other folders, a few folders per check. Turn off to check only the active folders and the notes open in tabs.")
         .addToggle((t) =>
@@ -110,99 +325,9 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
             await save(true);
           })
         );
+    } else if (s.scope === "folders") {
+      this.folderList(host, s.folders, "Add a folder to check", () => save(true));
     }
-
-    if (s.scope === "folders") {
-      this.folderList(containerEl, s.folders, "Add a folder to check", () => save(true));
-    }
-
-    // How often
-    new Setting(containerEl).setName("How often").setHeading();
-    new Setting(containerEl)
-      .setName("Check every")
-      .setDesc("How soon other people's changes show. Shorter means more reading from the drive.")
-      .addDropdown((d) => {
-        for (const n of INTERVALS) d.addOption(String(n), n < 60 ? `${n} seconds` : n === 60 ? "1 minute" : `${n / 60} minutes`);
-        if (!INTERVALS.includes(s.intervalSeconds)) d.addOption(String(s.intervalSeconds), `${s.intervalSeconds} seconds`);
-        d.setValue(String(s.intervalSeconds)).onChange(async (v) => {
-          s.intervalSeconds = Number(v);
-          await save();
-        });
-      });
-    new Setting(containerEl)
-      .setName("Folders per check")
-      .setDesc("A vault with more folders than this is gone through over several checks. Lower it if Obsidian feels slow while checking; raise it if changes take too long to show.")
-      .addDropdown((d) => {
-        for (const n of FOLDER_BUDGETS) d.addOption(String(n), n.toLocaleString());
-        if (!FOLDER_BUDGETS.includes(s.folderBudget)) d.addOption(String(s.folderBudget), s.folderBudget.toLocaleString());
-        d.setValue(String(s.folderBudget)).onChange(async (v) => {
-          s.folderBudget = Number(v);
-          await save();
-        });
-      });
-    new Setting(containerEl)
-      .setName("Check when you come back to Obsidian")
-      .setDesc("Also checks the folders of open notes when you switch back to Obsidian or open a note.")
-      .addToggle((t) =>
-        t.setValue(s.checkOnFocus).onChange(async (v) => {
-          s.checkOnFocus = v;
-          await save();
-        })
-      );
-
-    // Leave alone
-    new Setting(containerEl).setName("Leave alone").setHeading();
-    new Setting(containerEl)
-      .setName("Skip Obsidian's excluded files")
-      .setDesc("Folders listed in Settings → Files and links → Excluded files aren't checked. A quick way to leave out big folders nobody uses in Obsidian.")
-      .addToggle((t) =>
-        t.setValue(s.skipExcluded).onChange(async (v) => {
-          s.skipExcluded = v;
-          await save(true);
-        })
-      );
-    new Setting(containerEl)
-      .setName("Check edits to")
-      .setDesc("New and deleted files are found either way. Checking for edits reads each file's details once per check.")
-      .addDropdown((d) =>
-        d
-          .addOptions({ notes: "Notes, bases and canvases", all: "Every file (slower)" })
-          .setValue(s.editTypes)
-          .onChange(async (v) => {
-            s.editTypes = v === "all" ? "all" : "notes";
-            await save();
-          })
-      );
-    new Setting(containerEl).setName("Folders to skip").setDesc("Never checked, whatever is chosen above.");
-    this.folderList(containerEl, s.skipFolders, "Add a folder to skip", () => save(true));
-
-    // Display
-    new Setting(containerEl).setName("Display").setHeading();
-    new Setting(containerEl)
-      .setName("Show in the status bar")
-      .setDesc("The time of the last check. Click it to check now.")
-      .addToggle((t) =>
-        t.setValue(s.statusBar).onChange(async (v) => {
-          s.statusBar = v;
-          await save();
-        })
-      );
-    new Setting(containerEl)
-      .setName("Notify when changes are picked up")
-      .setDesc("A short message each time other people's changes are found.")
-      .addToggle((t) =>
-        t.setValue(s.noticeOnChanges).onChange(async (v) => {
-          s.noticeOnChanges = v;
-          await save();
-        })
-      );
-
-    this.help(containerEl);
-  }
-
-  /** Updates the status lines in place after a check, if the tab is open. */
-  refreshStatus(): void {
-    if (this.statusLines.length && this.containerEl.isConnected) this.fillStatus();
   }
 
   private fillStatus(): void {
@@ -210,6 +335,7 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
     const s = plugin.settings;
     const r = plugin.refresher;
     const [lastEl, passEl, activeEl, totalsEl] = this.statusLines;
+    if (!lastEl) return;
 
     if (!s.enabled) lastEl.setText("Checking is off. Check now still works.");
     else if (r.last) lastEl.setText(`Last check ${timeOf(r.last.at)}: ${describeCheck(r.last, false)}`);
@@ -294,7 +420,6 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
   }
 
   private help(container: HTMLElement): void {
-    new Setting(container).setName("Help").setHeading();
     const el = container.createDiv({ cls: "shared-drive-refresh-help" });
     el.createEl("p", {
       text: "Obsidian normally hears about changed files from your computer. On a network drive, changes made from other computers often never reach it, so coworkers' new or edited notes don't show until you restart. This plugin looks at the drive every few seconds and tells Obsidian what changed. The file list, search, Bases and other plugins then update by themselves.",
@@ -328,6 +453,33 @@ export class SharedDriveRefreshSettingTab extends PluginSettingTab {
 
     el.createEl("p", { cls: "setting-item-description", text: `Version ${this.plugin.manifest.version}` });
   }
+}
+
+function isRow(part: Row | Section): part is Row {
+  return part.section !== true;
+}
+
+function rowDef(row: Row): SettingDefinition {
+  return { name: row.name, desc: row.desc, aliases: row.aliases, render: (setting: Setting) => {
+    setting.setName(row.name);
+    if (row.desc) setting.setDesc(row.desc);
+    row.build(setting);
+  } };
+}
+
+/** Custom content drawn into the row's own element, with the row styling taken off. */
+function sectionDef(section: Section): SettingDefinition {
+  return {
+    name: section.name,
+    aliases: section.aliases,
+    render: (setting: Setting) => {
+      const host = setting.settingEl;
+      host.empty();
+      host.removeClass("setting-item");
+      host.addClass("shared-drive-refresh-section");
+      section.build(host);
+    },
+  };
 }
 
 function duration(ms: number): string {

@@ -31,3 +31,13 @@
   font-weight: var(--font-semibold);
   margin: var(--size-4-3, 12px) 0 var(--size-4-1, 4px);
 }
+
+/* Lists and help drawn inside a settings row (Obsidian 1.13+ settings layout). */
+.shared-drive-refresh-section {
+  display: block;
+  padding: var(--size-4-2, 8px) 0;
+}
+
+.shared-drive-refresh-section > .shared-drive-refresh-help {
+  padding: 0 var(--size-4-3, 12px);
+}
