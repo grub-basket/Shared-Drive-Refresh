@@ -47,6 +47,10 @@ The settings tab also shows how long a full pass through the vault takes, so you
 
 ## Install
 
+### From the community store
+
+Install it from the [Shared Drive Refresh store page](https://community.obsidian.md/plugins/shared-drive-refresh), or in Obsidian go to **Settings → Community plugins → Browse**, search for "Shared Drive Refresh", then install and enable it.
+
 ### With BRAT
 
 1. Install **BRAT** from Settings → Community plugins.
